@@ -2,7 +2,7 @@
 
 面向要改代码的人。普通使用与配网看 [README.md](README.md)，运行原理、DDNS 调度与厂商接口细节看 [TECHNICAL.md](TECHNICAL.md)。
 
-作者 雾雨卢本伟
+作者 宇佐煎香鱼
 
 ## 构建环境
 
