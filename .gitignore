@@ -6,5 +6,7 @@
 *.log
 *.tmp
 *.bak
+compile_commands.json
+*.pyc
 .DS_Store
 Thumbs.db

@@ -2,24 +2,16 @@
 #include <EEPROM.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266WiFi.h>
-#include <ESP8266Ping.h>
-#include <ESP8266HTTPClient.h>
-#include <WiFiClientSecureBearSSL.h>
-#include <ArduinoJson.h>
-#include <bearssl/bearssl_hmac.h>
-#include <bearssl/bearssl_hash.h>
 #include <stddef.h>
 #include <cstdint>
 #include <cstring>
-#include <memory>
-#include <time.h>
+#include "app_context.h"
 #include "web_ui.h"
-#include "tls_roots.h"
 
 namespace {
+
 constexpr uint32_t CONFIG_MAGIC = 0x4553503C;  // 配置版本标记 ASCII 为 ESP< 结构体布局变动时必须换值
 constexpr size_t EEPROM_SIZE = 4096;  // ESP8266 EEPROM 模拟区固定占一个 flash 扇区 4KB
-constexpr uint16_t WIFI_CONNECT_TIMEOUT_MS = 15000;  // 估算 待测 超过 15 秒未连上按失败处理
 constexpr uint32_t WIFI_ATTEMPT_DELAY_MS = 800;  // 估算 等当前 HTTP 响应发完再切信道 见 TECHNICAL 非阻塞连接
 constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 15000;  // 估算 掉线后每 15 秒重连一次
 constexpr uint32_t PORTAL_FALLBACK_DELAY_MS = 5000;  // 估算 重连 5 秒仍未成功就开配网 AP
@@ -40,74 +32,19 @@ constexpr uint32_t DDNS_RETRY_MIN_SEC = 10;  // 同上 重试间隔下限
 constexpr uint32_t DDNS_RETRY_MAX_SEC = 3600;  // 同上 重试间隔上限
 constexpr uint32_t DDNS_FORCE_MIN_SEC = 600;  // 同上 强制更新下限
 constexpr uint32_t DDNS_FORCE_MAX_SEC = 2592000;  // 同上 强制更新上限 30 天
-constexpr time_t MIN_VALID_EPOCH = 1000000000;  // 2001-09-09 2001 年前的时钟视为未校时
 constexpr uint16_t SETUP_AP_CHANNEL_DELAY_MS = 300;  // 估算 AP 切换信道后等客户端重连
-constexpr uint32_t IP_SCAN_BUDGET_MS = 30000;  // 估算 待测 静态 IP 顺延总时限 满网段时单次 ping 约 1 秒
 constexpr char CLEAR_SECRET_VALUE[] = "-";
 constexpr char SETUP_AP_SSID[] = "ESP8266-Setup";
 constexpr char DDNS_GET[] = "GET";
 constexpr char DDNS_POST[] = "POST";
-const char ALIYUN_API_HOST[] = "https://alidns.aliyuncs.com/?";
-const char ALIYUN_API_VERSION[] = "2015-01-09";
 const char ALIYUN_RR_DEFAULT[] = "@";
-const char DNSPOD_API_HOST[] = "https://dnspod.tencentcloudapi.com";
-const char DNSPOD_API_NAME[] = "dnspod.tencentcloudapi.com";
-const char DNSPOD_SERVICE[] = "dnspod";
-const char DNSPOD_API_VERSION[] = "2021-03-23";
-const char CALLBACK_RECORD_TYPE[] = "A";
-const char CALLBACK_RECORD_TTL[] = "600";
 const char* const DDNS_PROVIDERS[] = {"generic", "aliyun", "cloudflare", "dnspod"};
 const char* const DDNS_RECORD_TYPES[] = {"A", "AAAA", "CNAME"};
 const char* const NTP_SERVERS[] = {"pool.ntp.org", "time.nist.gov"};
 
-const char* const DEFAULT_PUBLIC_IP_APIS[] = {
-  "https://ipv4.icanhazip.com",
-  "https://api.ipify.org",
-  "https://checkip.amazonaws.com",
-  "https://ifconfig.me/ip"
-};
-constexpr size_t DEFAULT_PUBLIC_IP_API_COUNT = sizeof(DEFAULT_PUBLIC_IP_APIS) / sizeof(DEFAULT_PUBLIC_IP_APIS[0]);
+}
 
-struct DeviceConfig {
-  uint32_t magic;
-  char wifiSsid[33];
-  char wifiPassword[65];
-  char staticIp[16];
-  char gateway[16];
-  char subnet[16];
-  char dns[16];
-  char ddnsHostname[96];
-  char ddnsUsername[48];
-  char ddnsPassword[64];
-  char ddnsUrl[192];
-  char ddnsProvider[16];
-  char aliyunAccessKeyId[64];
-  char aliyunAccessKeySecret[96];
-  char aliyunDomainName[96];
-  char aliyunRR[64];
-  char aliyunType[8];
-  char cloudflareApiToken[96];
-  char cloudflareZoneId[40];
-  char cloudflareRecordId[40];
-  char tencentSecretId[64];
-  char tencentSecretKey[96];
-  char tencentDomain[96];
-  char tencentSubDomain[64];
-  char tencentRecordType[8];
-  char ddnsIpUrl[128];
-  char ddnsSuccess[32];
-  char ddnsMethod[8];
-  char ddnsBody[256];
-  char ddnsHeaders[256];
-  char apPassword[65];
-  uint32_t ddnsIntervalSec;
-  uint32_t ddnsRetrySec;
-  uint32_t ddnsForceSec;
-  uint16_t webPort;
-  uint8_t tlsInsecure;
-  uint32_t crc;
-};
-
+// 连接任务状态 仅在 main.cpp 内使用
 enum class ConnectJob : uint8_t { None, Probe, Save };
 
 struct ConnectAttempt {
@@ -122,87 +59,15 @@ struct ConnectAttempt {
   bool dhcpAddresses = false;
 };
 
-DeviceConfig config{};
-DeviceConfig* stagingConfig = nullptr;
-ConnectAttempt connectAttempt;
-ESP8266WebServer dashboardServer(DEFAULT_WEB_PORT);
-ESP8266WebServer apServer(DEFAULT_WEB_PORT);
-bool setupPortalActive = false;
-bool serverStarted = false;
-bool apRoutesReady = false;
-bool dashboardRoutesReady = false;
-uint32_t lastWifiRetry = 0;
-uint32_t portalHoldUntil = 0;
-String currentDdnsIp;
-String lastDdnsIp;
-uint32_t lastDdnsSync = 0;
-uint32_t nextDdnsAttempt = 0;
+DeviceConfig config{};  // EEPROM 载入后的完整配置 运行期唯一权威副本
+String currentDdnsIp;  // 本轮探测到的公网 IP 页面与 DDNS 共用
+String lastDdnsIp;  // 上一次写入 DDNS 成功的公网 IP
+uint32_t lastDdnsSync = 0;  // 上次成功写入的 millis
+uint32_t nextDdnsAttempt = 0;  // 下次 DDNS 尝试的 millis
 
-// 只截取 scheme:// 到下一个 / 之间的主机段 否则 query 或 path 里带厂商域名会选错信任根
-String hostFromUrl(const String& url) {
-  int schemeAt = url.indexOf("://");
-  if (schemeAt < 0) {
-    return String();
-  }
-  int hostStart = schemeAt + 3;
-  int hostEnd = url.indexOf('/', hostStart);
-  String host = hostEnd < 0 ? url.substring(hostStart) : url.substring(hostStart, hostEnd);
-  int userAt = host.lastIndexOf('@');
-  if (userAt >= 0) {
-    host = host.substring(userAt + 1);
-  }
-  int portAt = host.indexOf(':');
-  if (portAt >= 0) {
-    host = host.substring(0, portAt);
-  }
-  host.toLowerCase();
-  return host;
-}
+namespace {
 
-// 主机名等于后缀或为其子域才算匹配 避免 amazonaws.com 出现在别处也命中
-bool hostMatches(const String& host, const char* suffix) {
-  size_t length = strlen(suffix);
-  if (host.length() == length) {
-    return host.equalsIgnoreCase(suffix);
-  }
-  return host.length() > length && host.endsWith(String(".") + suffix);
-}
-
-const char* rootPemForUrl(const String& url) {
-  String host = hostFromUrl(url);
-  if (hostMatches(host, "ipify.org") || hostMatches(host, "icanhazip.com") || hostMatches(host, "cloudflare.com")) {
-    return TLS_ROOT_GTS_R4;
-  }
-  if (hostMatches(host, "amazonaws.com")) {
-    return TLS_ROOT_AMAZON_CA1;
-  }
-  if (hostMatches(host, "aliyuncs.com")) {
-    return TLS_ROOT_GLOBALSIGN_R3;
-  }
-  if (hostMatches(host, "tencentcloudapi.com")) {
-    return TLS_ROOT_DIGICERT_G2;
-  }
-  return TLS_ROOT_ISRG_X1;
-}
-
-struct SecureConnection {
-  std::unique_ptr<BearSSL::X509List> anchors;
-  std::unique_ptr<BearSSL::WiFiClientSecure> client;
-
-  explicit SecureConnection(const String& url) {
-    client.reset(new BearSSL::WiFiClientSecure);
-    if (config.tlsInsecure) {
-      client->setInsecure();
-      return;
-    }
-    anchors.reset(new BearSSL::X509List(rootPemForUrl(url)));
-    if (anchors->getCount() == 0) {
-      Serial.println("证书信任根加载失败，本次请求将失败");
-    }
-    client->setTrustAnchors(anchors.get());
-    client->setBufferSizes(4096, 512);  // 4KB 接收缓冲启用 RFC 6066 最大分片扩展 握手内存约 10KB 见 TECHNICAL
-  }
-};
+DeviceConfig* stagingConfig = nullptr;  // 待保存配置副本 只在连接任务期间存在
 
 DeviceConfig& staging() {
   if (stagingConfig == nullptr) {
@@ -216,6 +81,18 @@ void releaseStaging() {
   stagingConfig = nullptr;
 }
 
+ConnectAttempt connectAttempt;
+ESP8266WebServer dashboardServer(DEFAULT_WEB_PORT);
+ESP8266WebServer apServer(DEFAULT_WEB_PORT);
+bool setupPortalActive = false;
+bool serverStarted = false;
+bool apRoutesReady = false;
+bool dashboardRoutesReady = false;
+uint32_t lastReconnectMs = 0;  // 上次发起 WiFi 重连的时刻 重连间隔 15 秒的计时基准
+uint32_t portalFallbackAt = PORTAL_FALLBACK_DELAY_MS;  // 该开配网 AP 的 millis 每次重连后顺延 5 秒
+uint32_t portalHoldUntil = 0;
+}
+
 bool copyText(char* target, size_t targetSize, const String& value) {
   bool fits = value.length() + 1 <= targetSize;
   if (!fits) {
@@ -226,6 +103,24 @@ bool copyText(char* target, size_t targetSize, const String& value) {
   value.toCharArray(target, targetSize);
   return fits;
 }
+
+// Arduino 核心没有公开 crc32 接口 自写一份标准 crc32 多项式 0xEDB88320
+uint32_t crc32Of(const uint8_t* data, size_t length) {
+  uint32_t crc = 0xFFFFFFFF;
+  for (size_t index = 0; index < length; index++) {
+    crc ^= data[index];
+    for (uint8_t bit = 0; bit < 8; bit++) {
+      crc = (crc >> 1) ^ (0xEDB88320 & (0 - (crc & 1)));
+    }
+  }
+  return ~crc;
+}
+
+uint32_t configChecksum() {
+  return crc32Of(reinterpret_cast<const uint8_t*>(&config), offsetof(DeviceConfig, crc));
+}
+
+namespace {
 
 void applySecretValue(char* field, size_t size, const String& submitted) {
   String value = submitted;
@@ -261,10 +156,6 @@ void normalizeRecordType(char* recordType, size_t size) {
   }
 }
 
-bool isCallbackRecordType(const char* recordType) {
-  return strcmp(recordType, CALLBACK_RECORD_TYPE) == 0;
-}
-
 bool parsePort(const String& text, uint16_t& port) {
   String value = text;
   value.trim();
@@ -284,39 +175,9 @@ bool parsePort(const String& text, uint16_t& port) {
   return true;
 }
 
-uint32_t randomWord() {
-  return RANDOM_REG32;
-}
-
-String makeNonce() {
-  String nonce(ESP.getChipId(), HEX);
-  nonce += '-'; nonce += String(randomWord(), HEX);
-  nonce += '-'; nonce += String(micros(), HEX);
-  nonce += '-'; nonce += String(ESP.getCycleCount(), HEX);
-  return nonce;
-}
-
 void startClock() {
   configTime(0, 0, NTP_SERVERS[0], NTP_SERVERS[1]);
 }
-
-// Arduino 核心没有公开 crc32 接口 自写一份标准 crc32 多项式 0xEDB88320
-uint32_t crc32Of(const uint8_t* data, size_t length) {
-  uint32_t crc = 0xFFFFFFFF;
-  for (size_t index = 0; index < length; index++) {
-    crc ^= data[index];
-    for (uint8_t bit = 0; bit < 8; bit++) {
-      crc = (crc >> 1) ^ (0xEDB88320 & (0 - (crc & 1)));
-    }
-  }
-  return ~crc;
-}
-
-uint32_t configChecksum() {
-  return crc32Of(reinterpret_cast<const uint8_t*>(&config), offsetof(DeviceConfig, crc));
-}
-
-bool saveConfig();
 
 void setDefaults() {
   memset(&config, 0, sizeof(config));
@@ -363,114 +224,11 @@ bool loadConfig() {
   return true;
 }
 
-bool saveConfig() {
-  config.magic = CONFIG_MAGIC;
-  config.crc = configChecksum();
-  EEPROM.put(0, config);
-  if (EEPROM.commit()) {
-    return true;
-  }
-  Serial.println("配置写入 EEPROM 失败");
-  return false;
-}
-
-bool parseIp(const char* text, IPAddress& address) {
-  return address.fromString(text);
-}
-
 bool isIpv4Text(const String& text) {
   String value = text;
   value.trim();
   IPAddress parsed;
   return value.length() > 0 && parsed.fromString(value);
-}
-
-bool configureStaticIp() {
-  IPAddress ip;
-  IPAddress gateway;
-  IPAddress subnet;
-  IPAddress dns;
-  if (!parseIp(config.staticIp, ip) || !parseIp(config.gateway, gateway) ||
-      !parseIp(config.subnet, subnet) || !parseIp(config.dns, dns)) {
-    return false;
-  }
-  return WiFi.config(ip, gateway, subnet, dns);
-}
-
-uint32_t ipToNumber(const IPAddress& address) {
-  return (static_cast<uint32_t>(address[0]) << 24) |
-         (static_cast<uint32_t>(address[1]) << 16) |
-         (static_cast<uint32_t>(address[2]) << 8) |
-         address[3];
-}
-
-IPAddress numberToIp(uint32_t value) {
-  return IPAddress((value >> 24) & 0xff, (value >> 16) & 0xff,
-                   (value >> 8) & 0xff, value & 0xff);
-}
-
-bool findAvailableIp(IPAddress& selectedIp, bool& timedOut) {
-  timedOut = false;
-  IPAddress preferredIp;
-  IPAddress gateway;
-  IPAddress subnet;
-  IPAddress dns;
-  if (!parseIp(config.staticIp, preferredIp) || !parseIp(config.gateway, gateway) ||
-      !parseIp(config.subnet, subnet) || !parseIp(config.dns, dns)) {
-    return false;
-  }
-  uint32_t network = ipToNumber(preferredIp) & ipToNumber(subnet);
-  uint32_t broadcast = network | ~ipToNumber(subnet);
-  uint32_t candidate = ipToNumber(preferredIp);
-  if (candidate <= network || candidate >= broadcast) {
-    candidate = network + 1;
-  }
-  uint32_t scanStart = millis();
-  while (candidate < broadcast) {
-    if (millis() - scanStart >= IP_SCAN_BUDGET_MS) {
-      Serial.printf("静态 IP 顺延超过 %u 秒仍未找到可用地址\n", static_cast<unsigned>(IP_SCAN_BUDGET_MS / 1000));
-      timedOut = true;
-      return false;
-    }
-    IPAddress candidateIp = numberToIp(candidate);
-    if (candidateIp == WiFi.localIP() || !Ping.ping(candidateIp, 1)) {  // 只探测 1 次 单次超时约 1 秒 待测
-      selectedIp = candidateIp;
-      return true;
-    }
-    Serial.printf("IP %s 已占用，顺延测试\n", candidateIp.toString().c_str());
-    candidate++;
-  }
-  return false;
-}
-
-bool connectWithAvailableStaticIp() {
-  IPAddress selectedIp;
-  bool timedOut = false;
-  if (!findAvailableIp(selectedIp, timedOut)) {
-    if (timedOut && WiFi.status() == WL_CONNECTED) {
-      Serial.println("静态 IP 探测超时，先按 DHCP 地址继续运行");
-      return true;
-    }
-    return false;
-  }
-  if (selectedIp.toString() != String(config.staticIp)) {
-    Serial.printf("静态 IP 冲突，改用 %s\n", selectedIp.toString().c_str());
-    copyText(config.staticIp, sizeof(config.staticIp), selectedIp.toString());
-    saveConfig();
-  }
-  WiFi.disconnect();
-  delay(100);
-  if (!configureStaticIp()) {
-    return false;
-  }
-  WiFi.begin(config.wifiSsid, config.wifiPassword);
-  uint32_t startedAt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startedAt < WIFI_CONNECT_TIMEOUT_MS) {
-    delay(250);
-    Serial.print('.');
-  }
-  Serial.println();
-  return WiFi.status() == WL_CONNECTED;
 }
 
 String htmlEscape(const String& value) {
@@ -588,7 +346,7 @@ const char PAGE_HEAD[] PROGMEM = "<!doctype html><html lang=\"zh-CN\"><head><met
 const char PAGE_STYLE_END[] PROGMEM = "</style><script>";
 const char PAGE_BODY_OPEN[] PROGMEM = "</script></head><body>";
 const char PAGE_END[] PROGMEM = "</body></html>";
-const char BUSY_PAGE[] PROGMEM = "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>ESP8266 Core</title></head><body style=\"margin:0;padding:28px;background:#0c1118;color:#e7edf5;font:15px/1.7 Arial,'Microsoft YaHei',sans-serif\"><h1 style=\"font-size:18px;margin:0 0 10px\">__TITLE__</h1><p style=\"color:#9fb0c4;margin:0\">__BODY__</p></body></html>";
+const char BUSY_PAGE[] PROGMEM = "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>ESP8266 Core</title></head><body style=\"margin:0;padding:24px;background:#0c1118;color:#e7edf5;font:15px/1.7 Arial,'Microsoft YaHei',sans-serif\"><h1 style=\"font-size:18px;margin:0 0 8px\">__TITLE__</h1><p style=\"color:#9fb0c4;margin:0\">__BODY__</p></body></html>";
 
 size_t streamSection(ESP8266WebServer* target, const char* section, const PageToken* tokens, size_t count) {
   size_t total = strlen_P(reinterpret_cast<PGM_P>(section));
@@ -748,7 +506,8 @@ void finishConnectAttempt() {
   }
   Serial.printf("WiFi 连接成功: %s\n", pendingConfig.wifiSsid);
   if (connectAttempt.job == ConnectJob::Probe) {
-    // 探针成功后仍按住配网 AP 10 分钟 期间仪表盘不启动 让用户能接着填完再保存 已知取舍
+    // 探针成功后仍按住配网 AP 10 分钟 让用户接着填完再保存
+    // 期间不起仪表盘 因为 apServer 与 dashboardServer 都绑 80 端口 同一时刻只能起一个
     portalHoldUntil = millis() + PORTAL_HOLD_MS;
     releaseStaging();
     return;
@@ -1197,493 +956,17 @@ void startWebServer() {
   serverStarted = true;
   Serial.printf("Web 服务: http://%s:%u\n", WiFi.localIP().toString().c_str(), config.webPort);
 }
-
-bool waitForNetworkTime(uint32_t timeoutMs);
-
-String replacePlaceholders(String url) {
-  url.replace("{hostname}", config.ddnsHostname);
-  url.replace("{ip}", currentDdnsIp);
-  url.replace("{user}", config.ddnsUsername);
-  url.replace("{password}", config.ddnsPassword);
-  url.replace("#{domain}", config.ddnsHostname);
-  url.replace("#{ip}", currentDdnsIp);
-  url.replace("#{recordType}", CALLBACK_RECORD_TYPE);
-  url.replace("#{ttl}", CALLBACK_RECORD_TTL);
-  return url;
 }
 
-String httpGetBody(const String& url, int& status) {
-  SecureConnection secure(url);
-  HTTPClient http;
-  if (!http.begin(*secure.client, url)) {
-    status = -1;
-    return "";
+bool saveConfig() {
+  config.magic = CONFIG_MAGIC;
+  config.crc = configChecksum();
+  EEPROM.put(0, config);
+  if (EEPROM.commit()) {
+    return true;
   }
-  status = http.GET();
-  if (status < 0 && !config.tlsInsecure) {
-    char message[128];
-    secure.client->getLastSSLError(message, sizeof(message));
-    Serial.printf("[tls] %s => %s\n", url.c_str(), message);
-  }
-  String body = http.getString();
-  http.end();
-  return body;
-}
-
-String fetchPublicIp() {
-  if (!config.tlsInsecure && !waitForNetworkTime(5000)) {
-    Serial.println("系统时间未就绪，跳过公网 IP 获取");
-    return "";
-  }
-  String urls[DEFAULT_PUBLIC_IP_API_COUNT + 1];
-  size_t urlCount = 0;
-  if (strlen(config.ddnsIpUrl) > 0) {
-    urls[urlCount++] = config.ddnsIpUrl;
-  }
-  for (size_t index = 0; index < DEFAULT_PUBLIC_IP_API_COUNT; index++) {
-    if (urlCount == 0 || urls[0] != DEFAULT_PUBLIC_IP_APIS[index]) {
-      urls[urlCount++] = DEFAULT_PUBLIC_IP_APIS[index];
-    }
-  }
-  for (size_t index = 0; index < urlCount; index++) {
-    int status = 0;
-    String address = httpGetBody(urls[index], status);
-    address.trim();
-    IPAddress parsed;
-    if (status == 200 && parsed.fromString(address)) {
-      Serial.printf("公网 IP: %s <- %s\n", address.c_str(), urls[index].c_str());
-      return address;
-    }
-    Serial.printf("公网 IP 接口失败: %s (%d)\n", urls[index].c_str(), status);
-  }
-  return "";
-}
-
-bool ddnsResponseOk(int status, const String& response) {
-  if (status < 200 || status >= 300) {
-    return false;
-  }
-  return strlen(config.ddnsSuccess) == 0 || response.indexOf(config.ddnsSuccess) >= 0;
-}
-
-void addCallbackHeaders(HTTPClient& http) {
-  String headers = replacePlaceholders(config.ddnsHeaders);
-  int start = 0;
-  while (start < static_cast<int>(headers.length())) {
-    int end = headers.indexOf('\n', start);
-    if (end < 0) {
-      end = headers.length();
-    }
-    String line = headers.substring(start, end);
-    line.trim();
-    int separator = line.indexOf(':');
-    if (separator > 0) {
-      String name = line.substring(0, separator);
-      String value = line.substring(separator + 1);
-      name.trim();
-      value.trim();
-      http.addHeader(name, value);
-    }
-    start = end + 1;
-  }
-}
-
-String percentEncode(const String& value) {
-  const char hex[] = "0123456789ABCDEF";
-  String encoded;
-  for (size_t index = 0; index < value.length(); index++) {
-    unsigned char character = value[index];
-    if (isalnum(character) || character == '-' || character == '_' || character == '.' || character == '~') {
-      encoded += static_cast<char>(character);
-    } else {
-      encoded += '%';
-      encoded += hex[(character >> 4) & 0x0f];
-      encoded += hex[character & 0x0f];
-    }
-  }
-  return encoded;
-}
-
-// 核心没有可靠的 base64 导出接口 只为 40 字节以内的签名引一个库不划算 自写更省 flash
-String base64Encode(const uint8_t* data, size_t length) {
-  const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  String result;
-  for (size_t index = 0; index < length; index += 3) {
-    uint32_t block = static_cast<uint32_t>(data[index]) << 16;
-    if (index + 1 < length) {
-      block |= static_cast<uint32_t>(data[index + 1]) << 8;
-    }
-    if (index + 2 < length) {
-      block |= data[index + 2];
-    }
-    result += alphabet[(block >> 18) & 0x3f];
-    result += alphabet[(block >> 12) & 0x3f];
-    result += index + 1 < length ? alphabet[(block >> 6) & 0x3f] : '=';
-    result += index + 2 < length ? alphabet[block & 0x3f] : '=';
-  }
-  return result;
-}
-
-String hmacSha1Base64(const String& key, const String& message) {
-  br_hmac_key_context keyContext;
-  br_hmac_context hmacContext;
-  uint8_t digest[20];
-  br_hmac_key_init(&keyContext, &br_sha1_vtable, key.c_str(), key.length());
-  br_hmac_init(&hmacContext, &keyContext, sizeof(digest));
-  br_hmac_update(&hmacContext, message.c_str(), message.length());
-  br_hmac_out(&hmacContext, digest);
-  return base64Encode(digest, sizeof(digest));
-}
-
-void hmacSha256(const String& key, const String& message, uint8_t* output) {
-  br_hmac_key_context keyContext;
-  br_hmac_context hmacContext;
-  br_hmac_key_init(&keyContext, &br_sha256_vtable, key.c_str(), key.length());
-  br_hmac_init(&hmacContext, &keyContext, 32);
-  br_hmac_update(&hmacContext, message.c_str(), message.length());
-  br_hmac_out(&hmacContext, output);
-}
-
-String toHex(const uint8_t* data, size_t length) {
-  const char hex[] = "0123456789abcdef";
-  String result;
-  for (size_t index = 0; index < length; index++) {
-    result += hex[(data[index] >> 4) & 0x0f];
-    result += hex[data[index] & 0x0f];
-  }
-  return result;
-}
-
-String sha256Hex(const String& value) {
-  br_sha256_context context;
-  uint8_t digest[32];
-  br_sha256_init(&context);
-  br_sha256_update(&context, value.c_str(), value.length());
-  br_sha256_out(&context, digest);
-  return toHex(digest, sizeof(digest));
-}
-
-String hmacSha256Hex(const String& key, const String& message) {
-  uint8_t digest[32];
-  hmacSha256(key, message, digest);
-  return toHex(digest, sizeof(digest));
-}
-
-String utcTimestamp() {
-  time_t now = time(nullptr);
-  if (now < MIN_VALID_EPOCH) {
-    return "";
-  }
-  struct tm* utc = gmtime(&now);
-  char buffer[25];
-  strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", utc);
-  return String(buffer);
-}
-
-bool waitForNetworkTime(uint32_t timeoutMs) {
-  time_t now = time(nullptr);
-  uint32_t startedAt = millis();
-  while (now < MIN_VALID_EPOCH && millis() - startedAt < timeoutMs) {
-    delay(250);
-    now = time(nullptr);
-  }
-  return now >= MIN_VALID_EPOCH;
-}
-
-String aliyunCommonParams(const char* action) {
-  String params = "AccessKeyId=" + percentEncode(config.aliyunAccessKeyId);
-  params += "&Action=";
-  params += action;
-  params += "&Format=JSON&SignatureMethod=HMAC-SHA1&SignatureNonce=";
-  params += makeNonce();
-  params += "&SignatureVersion=1.0&Timestamp=" + percentEncode(utcTimestamp());
-  params += "&Version=";
-  params += ALIYUN_API_VERSION;
-  return params;
-}
-
-String aliyunRequest(const String& canonicalQuery, int& status) {
-  String stringToSign = "GET&%2F&" + percentEncode(canonicalQuery);
-  String signature = percentEncode(hmacSha1Base64(String(config.aliyunAccessKeySecret) + "&", stringToSign));
-  String url = String(ALIYUN_API_HOST) + canonicalQuery + "&Signature=" + signature;
-  return httpGetBody(url, status);
-}
-
-String aliyunFindRecordId(int& status) {
-  String query = aliyunCommonParams("DescribeDomainRecords");
-  query += "&DomainName=" + percentEncode(config.aliyunDomainName);
-  query += "&RRKeyWord=" + percentEncode(config.aliyunRR);
-  query += "&Type=" + percentEncode(config.aliyunType);
-  String response = aliyunRequest(query, status);
-  if (status != 200) {
-    return "";
-  }
-  DynamicJsonDocument document(4096);
-  if (deserializeJson(document, response)) {
-    return "";
-  }
-  for (JsonObject record : document["DomainRecords"]["Record"].as<JsonArray>()) {
-    if (String(record["RR"].as<const char*>()) == config.aliyunRR &&
-        String(record["Type"].as<const char*>()) == config.aliyunType) {
-      return record["RecordId"].as<String>();
-    }
-  }
-  return "";
-}
-
-bool aliyunWriteRecord(const String& recordId) {
-  String query = aliyunCommonParams("UpdateDomainRecord");
-  query += "&RR=" + percentEncode(config.aliyunRR);
-  query += "&RecordId=" + percentEncode(recordId);
-  query += "&Type=" + percentEncode(config.aliyunType);
-  query += "&Value=" + percentEncode(currentDdnsIp);
-  int status = 0;
-  String response = aliyunRequest(query, status);
-  Serial.printf("阿里云 DDNS 更新状态: %d\n", status);
-  return status == 200 && response.indexOf("ErrorCode") < 0;
-}
-
-bool updateAliyunDdns() {
-  if (strlen(config.aliyunAccessKeyId) == 0 || strlen(config.aliyunAccessKeySecret) == 0 ||
-      strlen(config.aliyunDomainName) == 0 || strlen(config.aliyunRR) == 0) {
-    Serial.println("阿里云 DDNS 配置不完整");
-    return false;
-  }
-  if (!waitForNetworkTime(5000)) {
-    Serial.println("尚未获取网络时间，跳过阿里云 DDNS");
-    return false;
-  }
-  int status = 0;
-  String recordId = aliyunFindRecordId(status);
-  if (recordId.length() == 0) {
-    Serial.printf("阿里云未找到匹配 DNS 记录: %d\n", status);
-    return false;
-  }
-  return aliyunWriteRecord(recordId);
-}
-
-bool updateCloudflareDdns() {
-  if (strlen(config.cloudflareApiToken) == 0 || strlen(config.cloudflareZoneId) == 0 ||
-      strlen(config.cloudflareRecordId) == 0 || strlen(config.ddnsHostname) == 0) {
-    Serial.println("Cloudflare DDNS 配置不完整");
-    return false;
-  }
-  String url = "https://api.cloudflare.com/client/v4/zones/";
-  url += config.cloudflareZoneId;
-  url += "/dns_records/";
-  url += config.cloudflareRecordId;
-  SecureConnection secure(url);
-  HTTPClient http;
-  if (!http.begin(*secure.client, url)) {
-    Serial.println("Cloudflare API 无法连接");
-    return false;
-  }
-  http.addHeader("Authorization", "Bearer " + String(config.cloudflareApiToken));
-  http.addHeader("Content-Type", "application/json");
-  StaticJsonDocument<512> payload;
-  payload["type"] = CALLBACK_RECORD_TYPE;
-  payload["name"] = config.ddnsHostname;
-  payload["content"] = currentDdnsIp;
-  payload["ttl"] = 120;  // Cloudflare API 文档 TTL 取值 1 或 60-86400 秒
-  payload["proxied"] = false;
-  String body;
-  serializeJson(payload, body);
-  int status = http.sendRequest("PATCH", body);
-  String response = http.getString();
-  http.end();
-  Serial.printf("Cloudflare DDNS 更新状态: %d\n", status);
-  return status == 200 && response.indexOf("\"success\":true") >= 0;
-}
-
-String tencentAuthorization(const String& payload, uint32_t timestamp) {
-  const String host = DNSPOD_API_NAME;
-  const String service = DNSPOD_SERVICE;
-  char dateBuffer[12];
-  time_t currentTime = static_cast<time_t>(timestamp);
-  strftime(dateBuffer, sizeof(dateBuffer), "%Y-%m-%d", gmtime(&currentTime));
-  const String date = dateBuffer;
-  String canonicalHeaders = "content-type:application/json; charset=utf-8\n";
-  canonicalHeaders += "host:" + host + "\n";
-  String signedHeaders = "content-type;host";
-  String canonicalRequest = "POST\n/\n\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + sha256Hex(payload);
-  String credentialScope = date + "/" + service + "/tc3_request";
-  String stringToSign = "TC3-HMAC-SHA256\n" + String(timestamp) + "\n" + credentialScope + "\n" + sha256Hex(canonicalRequest);
-  String secretDate = hmacSha256Hex("TC3" + String(config.tencentSecretKey), date);
-  String secretService = hmacSha256Hex(secretDate, service);
-  String secretSigning = hmacSha256Hex(secretService, "tc3_request");
-  String signature = hmacSha256Hex(secretSigning, stringToSign);
-  return "TC3-HMAC-SHA256 Credential=" + String(config.tencentSecretId) + "/" + credentialScope +
-         ", SignedHeaders=" + signedHeaders + ", Signature=" + signature;
-}
-
-String tencentRequest(const String& action, const String& payload, int& status) {
-  uint32_t timestamp = static_cast<uint32_t>(time(nullptr));
-  SecureConnection secure(DNSPOD_API_HOST);
-  HTTPClient http;
-  if (!http.begin(*secure.client, DNSPOD_API_HOST)) {
-    status = -1;
-    return "";
-  }
-  http.addHeader("Content-Type", "application/json; charset=utf-8");
-  http.addHeader("Host", DNSPOD_API_NAME);
-  http.addHeader("X-TC-Action", action);
-  http.addHeader("X-TC-Version", DNSPOD_API_VERSION);
-  http.addHeader("X-TC-Timestamp", String(timestamp));
-  http.addHeader("Authorization", tencentAuthorization(payload, timestamp));
-  status = http.POST(payload);
-  String response = http.getString();
-  http.end();
-  return response;
-}
-
-bool updateTencentDdns() {
-  if (strlen(config.tencentSecretId) == 0 || strlen(config.tencentSecretKey) == 0 ||
-      strlen(config.tencentDomain) == 0 || strlen(config.tencentSubDomain) == 0) {
-    Serial.println("腾讯云 DDNS 配置不完整");
-    return false;
-  }
-  if (!waitForNetworkTime(5000)) {
-    Serial.println("尚未获取网络时间，跳过腾讯云 DDNS");
-    return false;
-  }
-  StaticJsonDocument<384> query;
-  query["Domain"] = config.tencentDomain;
-  query["Subdomain"] = config.tencentSubDomain;
-  query["RecordType"] = config.tencentRecordType;
-  String payload;
-  serializeJson(query, payload);
-  int status = 0;
-  String response = tencentRequest("DescribeRecordList", payload, status);
-  if (status != 200) {
-    Serial.printf("腾讯云查询失败: %d\n", status);
-    return false;
-  }
-  DynamicJsonDocument document(4096);
-  if (deserializeJson(document, response) || document["Response"]["Error"].is<JsonObject>()) {
-    Serial.println("腾讯云响应解析或 API 返回失败");
-    return false;
-  }
-  JsonArray records = document["Response"]["RecordList"].as<JsonArray>();
-  if (records.isNull() || records.size() == 0) {
-    Serial.println("腾讯云未找到匹配 DNS 记录");
-    return false;
-  }
-  int recordId = records[0]["RecordId"] | 0;  // 只取第一条 未按记录类型二次筛选
-  StaticJsonDocument<512> update;
-  update["Domain"] = config.tencentDomain;
-  update["RecordId"] = recordId;
-  update["SubDomain"] = config.tencentSubDomain;
-  update["RecordLine"] = "默认";  // DNSPod 默认线路名 中文原样发送
-  update["Value"] = currentDdnsIp;
-  serializeJson(update, payload);
-  response = tencentRequest("ModifyRecord", payload, status);
-  Serial.printf("腾讯云 DDNS 更新状态: %d\n", status);
-  return status == 200 && response.indexOf("\"Error\"") < 0;
-}
-
-bool updateGenericDdns() {
-  if (strlen(config.ddnsUrl) == 0) {
-    return false;
-  }
-  String url = replacePlaceholders(config.ddnsUrl);
-  SecureConnection secure(url);
-  HTTPClient http;
-  if (!http.begin(*secure.client, url)) {
-    Serial.println("DDNS URL 无法连接");
-    return false;
-  }
-  addCallbackHeaders(http);
-  if (strlen(config.ddnsUsername) > 0) {
-    http.setAuthorization(config.ddnsUsername, config.ddnsPassword);
-  }
-  String method = config.ddnsMethod;
-  method.toUpperCase();
-  String body = replacePlaceholders(config.ddnsBody);
-  int status = http.sendRequest(method.c_str(), body);
-  String response = http.getString();
-  http.end();
-  bool success = ddnsResponseOk(status, response);
-  Serial.printf("通用 DDNS 状态: %d\n", status);
-  return success;
-}
-
-void scheduleDdnsAttempt(bool success) {
-  uint32_t delaySeconds = success ? config.ddnsIntervalSec : config.ddnsRetrySec;
-  nextDdnsAttempt = millis() + delaySeconds * 1000UL;
-}
-
-bool providerSupportsRecordType() {
-  if (strcmp(config.ddnsProvider, "aliyun") == 0) {
-    return isCallbackRecordType(config.aliyunType);
-  }
-  if (strcmp(config.ddnsProvider, "dnspod") == 0) {
-    return isCallbackRecordType(config.tencentRecordType);
-  }
-  return true;
-}
-
-void updateDdns() {
-  if (WiFi.status() != WL_CONNECTED) {
-    scheduleDdnsAttempt(false);
-    return;
-  }
-  currentDdnsIp = fetchPublicIp();
-  if (currentDdnsIp.length() == 0) {
-    Serial.println("公网 IP 获取失败");
-    scheduleDdnsAttempt(false);
-    return;
-  }
-  if (!providerSupportsRecordType()) {
-    Serial.println("当前记录类型不支持自动更新，已跳过写入");
-    lastDdnsIp = currentDdnsIp;
-    lastDdnsSync = millis();
-    scheduleDdnsAttempt(true);
-    return;
-  }
-  bool forceUpdate = lastDdnsSync == 0 || millis() - lastDdnsSync >= config.ddnsForceSec * 1000UL;
-  if (currentDdnsIp == lastDdnsIp && !forceUpdate) {
-    Serial.printf("公网 IP 未变化: %s\n", currentDdnsIp.c_str());
-    scheduleDdnsAttempt(true);
-    return;
-  }
-  bool success = false;
-  if (strcmp(config.ddnsProvider, "aliyun") == 0) {
-    success = updateAliyunDdns();
-  } else if (strcmp(config.ddnsProvider, "cloudflare") == 0) {
-    success = updateCloudflareDdns();
-  } else if (strcmp(config.ddnsProvider, "dnspod") == 0) {
-    success = updateTencentDdns();
-  } else {
-    success = updateGenericDdns();
-  }
-  if (success) {
-    lastDdnsIp = currentDdnsIp;
-    lastDdnsSync = millis();
-    Serial.println("DDNS 同步成功");
-  } else {
-    Serial.println("DDNS 同步失败，稍后重试");
-  }
-  scheduleDdnsAttempt(success);
-}
-
-bool connectWifi() {
-  if (strlen(config.wifiSsid) == 0) {
-    return false;
-  }
-  WiFi.mode(WIFI_STA);
-  WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
-  WiFi.begin(config.wifiSsid, config.wifiPassword);
-  uint32_t startedAt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startedAt < WIFI_CONNECT_TIMEOUT_MS) {
-    delay(250);
-    Serial.print('.');
-  }
-  Serial.println();
-  if (WiFi.status() != WL_CONNECTED) {
-    return false;
-  }
-  return connectWithAvailableStaticIp();
-}
+  Serial.println("配置写入 EEPROM 失败");
+  return false;
 }
 
 void setup() {
@@ -1730,12 +1013,13 @@ void loop() {
       dashboardServer.stop();
       serverStarted = false;
     }
-    if (millis() - lastWifiRetry >= WIFI_RETRY_INTERVAL_MS) {
-      lastWifiRetry = millis();
+    if (millis() - lastReconnectMs >= WIFI_RETRY_INTERVAL_MS) {
+      lastReconnectMs = millis();
+      portalFallbackAt = lastReconnectMs + PORTAL_FALLBACK_DELAY_MS;  // 重连尝试后仍不成功 5 秒就开 AP
       Serial.println("WiFi 已断开，尝试重连");
       WiFi.reconnect();
     }
-    if (millis() - lastWifiRetry >= PORTAL_FALLBACK_DELAY_MS) {
+    if (static_cast<int32_t>(millis() - portalFallbackAt) >= 0) {
       startSetupPortal();
     }
   }

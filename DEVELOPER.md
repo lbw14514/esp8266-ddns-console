@@ -28,7 +28,10 @@ ArduinoJson 不能升到 7.x：v7 改了 `StaticJsonDocument` / `DynamicJsonDocu
 
 | 路径 | 内容 |
 | --- | --- |
-| `src/main.cpp` | 全部固件逻辑：配置读写、WiFi 连接状态机、页面发送、三家 DNS API、通用 Callback |
+| `src/main.cpp` | 配置读写、页面分块发送、连接状态机、启动与 `loop` |
+| `src/app_context.h` | 三个源文件共用的 `DeviceConfig`、常量与全局状态声明 |
+| `src/net_wifi.cpp` | WiFi 连接、DHCP 地址与静态 IP 冲突顺延 |
+| `src/net_ddns.cpp` | 公网 IP 探测、三家 DNS API、通用 Callback、DDNS 调度 |
 | `src/web_ui.h` | 内嵌 CSS、JS 与两套页面正文，用 `__NAME__` 占位符替换 |
 | `src/tls_roots.h` | 5 个公共根证书 PEM，按目标主机名选用 |
 | `.github/workflows/build.yml` | CI，只做编译 |
