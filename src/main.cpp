@@ -9,36 +9,40 @@
 #include <bearssl/bearssl_hmac.h>
 #include <bearssl/bearssl_hash.h>
 #include <stddef.h>
+#include <cstdint>
+#include <cstring>
+#include <memory>
 #include <time.h>
 #include "web_ui.h"
 #include "tls_roots.h"
 
 namespace {
-constexpr uint32_t CONFIG_MAGIC = 0x4553503C;
-constexpr size_t EEPROM_SIZE = 4096;
-constexpr uint16_t WIFI_CONNECT_TIMEOUT_MS = 15000;
-constexpr uint32_t WIFI_ATTEMPT_DELAY_MS = 800;
-constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 15000;
-constexpr uint32_t PORTAL_FALLBACK_DELAY_MS = 5000;
-constexpr uint32_t PORTAL_HOLD_MS = 600000;
-constexpr uint32_t RESTART_DELAY_MS = 900;
-constexpr size_t AP_PASSWORD_MIN_LENGTH = 8;
-constexpr size_t STREAM_CHUNK_SIZE = 448;
-constexpr size_t STREAM_LOOKAHEAD_SIZE = 32;
-constexpr size_t MAX_PAGE_TOKENS = 48;
-constexpr size_t MAX_SCAN_RESULTS = 24;
-constexpr uint16_t DEFAULT_WEB_PORT = 80;
-constexpr uint32_t DEFAULT_DDNS_INTERVAL_SEC = 600;
-constexpr uint32_t DEFAULT_DDNS_RETRY_SEC = 60;
-constexpr uint32_t DEFAULT_DDNS_FORCE_SEC = 86400;
-constexpr uint32_t DDNS_INTERVAL_MIN_SEC = 10;
-constexpr uint32_t DDNS_INTERVAL_MAX_SEC = 604800;
-constexpr uint32_t DDNS_RETRY_MIN_SEC = 10;
-constexpr uint32_t DDNS_RETRY_MAX_SEC = 3600;
-constexpr uint32_t DDNS_FORCE_MIN_SEC = 600;
-constexpr uint32_t DDNS_FORCE_MAX_SEC = 2592000;
-constexpr time_t MIN_VALID_EPOCH = 1000000000;
-constexpr uint16_t SETUP_AP_CHANNEL_DELAY_MS = 300;
+constexpr uint32_t CONFIG_MAGIC = 0x4553503C;  // 配置版本标记 ASCII 为 ESP< 结构体布局变动时必须换值
+constexpr size_t EEPROM_SIZE = 4096;  // ESP8266 EEPROM 模拟区固定占一个 flash 扇区 4KB
+constexpr uint16_t WIFI_CONNECT_TIMEOUT_MS = 15000;  // 估算 待测 超过 15 秒未连上按失败处理
+constexpr uint32_t WIFI_ATTEMPT_DELAY_MS = 800;  // 估算 等当前 HTTP 响应发完再切信道 见 TECHNICAL 非阻塞连接
+constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 15000;  // 估算 掉线后每 15 秒重连一次
+constexpr uint32_t PORTAL_FALLBACK_DELAY_MS = 5000;  // 估算 重连 5 秒仍未成功就开配网 AP
+constexpr uint32_t PORTAL_HOLD_MS = 600000;  // 估算 待测 配网 AP 至少保持 10 分钟 让用户能改完再保存
+constexpr uint32_t RESTART_DELAY_MS = 900;  // 估算 留时间让浏览器收到保存成功的响应再重启
+constexpr size_t AP_PASSWORD_MIN_LENGTH = 8;  // WPA2 密码最短 8 位 协议规定
+constexpr size_t STREAM_CHUNK_SIZE = 448;  // 实测 整页约 24KB 分块发送 峰值从约 25KB 降到约 1KB
+constexpr size_t STREAM_LOOKAHEAD_SIZE = 32;  // 占位符最长约 17 字节 32 是覆盖跨块占位符的余量
+constexpr size_t MAX_PAGE_TOKENS = 48;  // 仪表盘实际替换项约 40 个 留余量
+constexpr size_t MAX_SCAN_RESULTS = 24;  // 页面最多展示 24 个去重后的 SSID
+constexpr uint16_t DEFAULT_WEB_PORT = 80;  // HTTP 默认端口 见 README 出厂默认值
+constexpr uint32_t DEFAULT_DDNS_INTERVAL_SEC = 600;  // README 出厂默认 10 分钟检查一次
+constexpr uint32_t DEFAULT_DDNS_RETRY_SEC = 60;  // README 出厂默认 失败后 1 分钟重试
+constexpr uint32_t DEFAULT_DDNS_FORCE_SEC = 86400;  // README 出厂默认 24 小时至少更新一次
+constexpr uint32_t DDNS_INTERVAL_MIN_SEC = 10;  // 页面校验下限 与 README 允许范围表一致
+constexpr uint32_t DDNS_INTERVAL_MAX_SEC = 604800;  // 页面校验上限 7 天
+constexpr uint32_t DDNS_RETRY_MIN_SEC = 10;  // 同上 重试间隔下限
+constexpr uint32_t DDNS_RETRY_MAX_SEC = 3600;  // 同上 重试间隔上限
+constexpr uint32_t DDNS_FORCE_MIN_SEC = 600;  // 同上 强制更新下限
+constexpr uint32_t DDNS_FORCE_MAX_SEC = 2592000;  // 同上 强制更新上限 30 天
+constexpr time_t MIN_VALID_EPOCH = 1000000000;  // 2001-09-09 2001 年前的时钟视为未校时
+constexpr uint16_t SETUP_AP_CHANNEL_DELAY_MS = 300;  // 估算 AP 切换信道后等客户端重连
+constexpr uint32_t IP_SCAN_BUDGET_MS = 30000;  // 估算 待测 静态 IP 顺延总时限 满网段时单次 ping 约 1 秒
 constexpr char CLEAR_SECRET_VALUE[] = "-";
 constexpr char SETUP_AP_SSID[] = "ESP8266-Setup";
 constexpr char DDNS_GET[] = "GET";
@@ -134,21 +138,48 @@ String lastDdnsIp;
 uint32_t lastDdnsSync = 0;
 uint32_t nextDdnsAttempt = 0;
 
-bool hostMatches(const String& url, const char* keyword) {
-  return url.indexOf(keyword) >= 0;
+// 只截取 scheme:// 到下一个 / 之间的主机段 否则 query 或 path 里带厂商域名会选错信任根
+String hostFromUrl(const String& url) {
+  int schemeAt = url.indexOf("://");
+  if (schemeAt < 0) {
+    return String();
+  }
+  int hostStart = schemeAt + 3;
+  int hostEnd = url.indexOf('/', hostStart);
+  String host = hostEnd < 0 ? url.substring(hostStart) : url.substring(hostStart, hostEnd);
+  int userAt = host.lastIndexOf('@');
+  if (userAt >= 0) {
+    host = host.substring(userAt + 1);
+  }
+  int portAt = host.indexOf(':');
+  if (portAt >= 0) {
+    host = host.substring(0, portAt);
+  }
+  host.toLowerCase();
+  return host;
+}
+
+// 主机名等于后缀或为其子域才算匹配 避免 amazonaws.com 出现在别处也命中
+bool hostMatches(const String& host, const char* suffix) {
+  size_t length = strlen(suffix);
+  if (host.length() == length) {
+    return host.equalsIgnoreCase(suffix);
+  }
+  return host.length() > length && host.endsWith(String(".") + suffix);
 }
 
 const char* rootPemForUrl(const String& url) {
-  if (hostMatches(url, "ipify.org") || hostMatches(url, "icanhazip.com") || hostMatches(url, "cloudflare.com")) {
+  String host = hostFromUrl(url);
+  if (hostMatches(host, "ipify.org") || hostMatches(host, "icanhazip.com") || hostMatches(host, "cloudflare.com")) {
     return TLS_ROOT_GTS_R4;
   }
-  if (hostMatches(url, "amazonaws.com")) {
+  if (hostMatches(host, "amazonaws.com")) {
     return TLS_ROOT_AMAZON_CA1;
   }
-  if (hostMatches(url, "aliyuncs.com")) {
+  if (hostMatches(host, "aliyuncs.com")) {
     return TLS_ROOT_GLOBALSIGN_R3;
   }
-  if (hostMatches(url, "tencentcloudapi.com")) {
+  if (hostMatches(host, "tencentcloudapi.com")) {
     return TLS_ROOT_DIGICERT_G2;
   }
   return TLS_ROOT_ISRG_X1;
@@ -169,7 +200,7 @@ struct SecureConnection {
       Serial.println("证书信任根加载失败，本次请求将失败");
     }
     client->setTrustAnchors(anchors.get());
-    client->setBufferSizes(4096, 512);
+    client->setBufferSizes(4096, 512);  // 4KB 接收缓冲启用 RFC 6066 最大分片扩展 握手内存约 10KB 见 TECHNICAL
   }
 };
 
@@ -269,6 +300,7 @@ void startClock() {
   configTime(0, 0, NTP_SERVERS[0], NTP_SERVERS[1]);
 }
 
+// Arduino 核心没有公开 crc32 接口 自写一份标准 crc32 多项式 0xEDB88320
 uint32_t crc32Of(const uint8_t* data, size_t length) {
   uint32_t crc = 0xFFFFFFFF;
   for (size_t index = 0; index < length; index++) {
@@ -346,6 +378,13 @@ bool parseIp(const char* text, IPAddress& address) {
   return address.fromString(text);
 }
 
+bool isIpv4Text(const String& text) {
+  String value = text;
+  value.trim();
+  IPAddress parsed;
+  return value.length() > 0 && parsed.fromString(value);
+}
+
 bool configureStaticIp() {
   IPAddress ip;
   IPAddress gateway;
@@ -370,7 +409,8 @@ IPAddress numberToIp(uint32_t value) {
                    (value >> 8) & 0xff, value & 0xff);
 }
 
-bool findAvailableIp(IPAddress& selectedIp) {
+bool findAvailableIp(IPAddress& selectedIp, bool& timedOut) {
+  timedOut = false;
   IPAddress preferredIp;
   IPAddress gateway;
   IPAddress subnet;
@@ -385,9 +425,15 @@ bool findAvailableIp(IPAddress& selectedIp) {
   if (candidate <= network || candidate >= broadcast) {
     candidate = network + 1;
   }
+  uint32_t scanStart = millis();
   while (candidate < broadcast) {
+    if (millis() - scanStart >= IP_SCAN_BUDGET_MS) {
+      Serial.printf("静态 IP 顺延超过 %u 秒仍未找到可用地址\n", static_cast<unsigned>(IP_SCAN_BUDGET_MS / 1000));
+      timedOut = true;
+      return false;
+    }
     IPAddress candidateIp = numberToIp(candidate);
-    if (candidateIp == WiFi.localIP() || !Ping.ping(candidateIp, 1)) {
+    if (candidateIp == WiFi.localIP() || !Ping.ping(candidateIp, 1)) {  // 只探测 1 次 单次超时约 1 秒 待测
       selectedIp = candidateIp;
       return true;
     }
@@ -399,7 +445,12 @@ bool findAvailableIp(IPAddress& selectedIp) {
 
 bool connectWithAvailableStaticIp() {
   IPAddress selectedIp;
-  if (!findAvailableIp(selectedIp)) {
+  bool timedOut = false;
+  if (!findAvailableIp(selectedIp, timedOut)) {
+    if (timedOut && WiFi.status() == WL_CONNECTED) {
+      Serial.println("静态 IP 探测超时，先按 DHCP 地址继续运行");
+      return true;
+    }
     return false;
   }
   if (selectedIp.toString() != String(config.staticIp)) {
@@ -493,28 +544,6 @@ void applyDhcpAddresses() {
   if (static_cast<uint32_t>(dns) != 0) {
     copyText(config.dns, sizeof(config.dns), dns.toString());
   }
-}
-
-void fillInvalidAddress(char* field, size_t size, IPAddress value) {
-  IPAddress parsed;
-  if (static_cast<uint32_t>(value) == 0) {
-    return;
-  }
-  String text = field;
-  text.trim();
-  if (text.length() == 0 || !parseIp(field, parsed)) {
-    copyText(field, size, value.toString());
-  }
-}
-
-void applyAddressFallback() {
-  if (WiFi.status() != WL_CONNECTED) {
-    return;
-  }
-  fillInvalidAddress(config.staticIp, sizeof(config.staticIp), WiFi.localIP());
-  fillInvalidAddress(config.gateway, sizeof(config.gateway), WiFi.gatewayIP());
-  fillInvalidAddress(config.subnet, sizeof(config.subnet), WiFi.subnetMask());
-  fillInvalidAddress(config.dns, sizeof(config.dns), WiFi.dnsIP());
 }
 
 String messageBlock(const String& message, const char* kind = "") {
@@ -714,11 +743,14 @@ void finishConnectAttempt() {
       WiFi.begin(config.wifiSsid, config.wifiPassword);
     }
     Serial.println("WiFi 连接失败");
+    releaseStaging();  // 失败就没有待保存的副本 别让它常驻 1.9KB
     return;
   }
   Serial.printf("WiFi 连接成功: %s\n", pendingConfig.wifiSsid);
   if (connectAttempt.job == ConnectJob::Probe) {
+    // 探针成功后仍按住配网 AP 10 分钟 期间仪表盘不启动 让用户能接着填完再保存 已知取舍
     portalHoldUntil = millis() + PORTAL_HOLD_MS;
+    releaseStaging();
     return;
   }
   if (connectAttempt.job == ConnectJob::Save) {
@@ -726,17 +758,18 @@ void finishConnectAttempt() {
     if (connectAttempt.dhcpAddresses) {
       applyDhcpAddresses();
       Serial.println("已按路由器分配的地址信息自动填写");
-    } else {
-      applyAddressFallback();
     }
     saveConfig();
-    portalHoldUntil = millis() + 3000;
+    portalHoldUntil = millis() + 3000;  // 保持 AP 3 秒让页面显示连接成功
     connectAttempt.restartAt = millis() + 3000;
   }
   releaseStaging();
 }
 
 void serviceConnectAttempt() {
+  if (!connectAttempt.active && connectAttempt.restartAt == 0) {
+    return;  // 没有连接任务就不取 staging 否则上电第一轮 loop 就常驻 1.9KB 配置副本
+  }
   DeviceConfig& pendingConfig = staging();
   if (connectAttempt.active && !connectAttempt.started &&
       static_cast<int32_t>(millis() - connectAttempt.startAt) >= 0) {
@@ -860,7 +893,10 @@ void handleApRoot() {
   String message;
   const char* kind = "";
   if (connectAttempt.resultReady && !connectAttempt.succeeded) {
-    message = "上次保存失败：无法连接该 WiFi，请检查名称与密码后重试。";
+    // 探针失败和保存失败是两件事 文案别混
+    message = connectAttempt.job == ConnectJob::Probe
+                  ? "上次测试连接失败：无法连接该 WiFi，请检查名称与密码后重试。"
+                  : "上次保存失败：无法连接该 WiFi，请检查名称与密码后重试。";
     kind = "err";
   }
   clearConnectResult();
@@ -933,7 +969,8 @@ void handleApProbe() {
   pendingConfig = config;
   copyText(pendingConfig.wifiSsid, sizeof(pendingConfig.wifiSsid), ssid);
   applySecretValue(pendingConfig.wifiPassword, sizeof(pendingConfig.wifiPassword), apServer.arg("wifiPassword"));
-  Serial.printf("测试连接 %s\n", pendingConfig.wifiSsid);  beginConnectAttempt(ConnectJob::Probe, false);
+  Serial.printf("测试连接 %s\n", pendingConfig.wifiSsid);
+  beginConnectAttempt(ConnectJob::Probe, false);
   sendJson(apServer, 200, connectStateJson());
 }
 
@@ -946,15 +983,35 @@ void handleApSave() {
     sendSetupPage(apServer, 409, "上一次连接仍在进行，请稍候。", "err");
     return;
   }
+  String ipText = apServer.arg("ip");
+  String gatewayText = apServer.arg("gateway");
+  String subnetText = apServer.arg("subnet");
+  String dnsText = apServer.arg("dns");
+  if (!isIpv4Text(ipText)) {
+    sendSetupPage(apServer, 400, "设备 IP 格式不正确，请填写如 192.168.1.50。", "err");
+    return;
+  }
+  if (!isIpv4Text(gatewayText)) {
+    sendSetupPage(apServer, 400, "网关格式不正确，请填写如 192.168.1.1。", "err");
+    return;
+  }
+  if (!isIpv4Text(subnetText)) {
+    sendSetupPage(apServer, 400, "子网掩码格式不正确，请填写如 255.255.255.0。", "err");
+    return;
+  }
+  if (!isIpv4Text(dnsText)) {
+    sendSetupPage(apServer, 400, "DNS 格式不正确，请填写如 8.8.8.8。", "err");
+    return;
+  }
   DeviceConfig& pendingConfig = staging();
   pendingConfig = config;
   copyText(pendingConfig.wifiSsid, sizeof(pendingConfig.wifiSsid), apServer.arg("ssid"));
   applySecretValue(pendingConfig.wifiPassword, sizeof(pendingConfig.wifiPassword), apServer.arg("wifiPassword"));
   applySecretValue(pendingConfig.apPassword, sizeof(pendingConfig.apPassword), apServer.arg("apPassword"));
-  copyText(pendingConfig.staticIp, sizeof(pendingConfig.staticIp), apServer.arg("ip"));
-  copyText(pendingConfig.gateway, sizeof(pendingConfig.gateway), apServer.arg("gateway"));
-  copyText(pendingConfig.subnet, sizeof(pendingConfig.subnet), apServer.arg("subnet"));
-  copyText(pendingConfig.dns, sizeof(pendingConfig.dns), apServer.arg("dns"));
+  copyText(pendingConfig.staticIp, sizeof(pendingConfig.staticIp), ipText);
+  copyText(pendingConfig.gateway, sizeof(pendingConfig.gateway), gatewayText);
+  copyText(pendingConfig.subnet, sizeof(pendingConfig.subnet), subnetText);
+  copyText(pendingConfig.dns, sizeof(pendingConfig.dns), dnsText);
   uint16_t port = 0;
   if (!parsePort(apServer.arg("port"), port)) {
     sendSetupPage(apServer, 400, "Web 端口需为 1-65535 之间的整数。", "err");
@@ -986,7 +1043,7 @@ void startSetupPortal() {
   }
   WiFi.mode(WIFI_AP_STA);
   portalHoldUntil = 0;
-  bool secured = strlen(config.apPassword) >= 8;
+  bool secured = strlen(config.apPassword) >= AP_PASSWORD_MIN_LENGTH;
   WiFi.softAP(SETUP_AP_SSID, secured ? config.apPassword : nullptr);
   delay(SETUP_AP_CHANNEL_DELAY_MS);
   if (!apRoutesReady) {
@@ -1022,14 +1079,34 @@ void handleRoot() {
 }
 
 bool applyFormConfig(ESP8266WebServer& source, String& error) {
+  String ipText = source.arg("ip");
+  String gatewayText = source.arg("gateway");
+  String subnetText = source.arg("subnet");
+  String dnsText = source.arg("dns");
+  if (!isIpv4Text(ipText)) {
+    error = "设备 IP 格式不正确，请填写如 192.168.1.50。";
+    return false;
+  }
+  if (!isIpv4Text(gatewayText)) {
+    error = "网关格式不正确，请填写如 192.168.1.1。";
+    return false;
+  }
+  if (!isIpv4Text(subnetText)) {
+    error = "子网掩码格式不正确，请填写如 255.255.255.0。";
+    return false;
+  }
+  if (!isIpv4Text(dnsText)) {
+    error = "DNS 格式不正确，请填写如 8.8.8.8。";
+    return false;
+  }
   DeviceConfig& pendingConfig = staging();
   pendingConfig = config;
   copyText(pendingConfig.wifiSsid, sizeof(pendingConfig.wifiSsid), source.arg("ssid"));
   applySecretValue(pendingConfig.wifiPassword, sizeof(pendingConfig.wifiPassword), source.arg("wifiPassword"));
-  copyText(pendingConfig.staticIp, sizeof(pendingConfig.staticIp), source.arg("ip"));
-  copyText(pendingConfig.gateway, sizeof(pendingConfig.gateway), source.arg("gateway"));
-  copyText(pendingConfig.subnet, sizeof(pendingConfig.subnet), source.arg("subnet"));
-  copyText(pendingConfig.dns, sizeof(pendingConfig.dns), source.arg("dns"));
+  copyText(pendingConfig.staticIp, sizeof(pendingConfig.staticIp), ipText);
+  copyText(pendingConfig.gateway, sizeof(pendingConfig.gateway), gatewayText);
+  copyText(pendingConfig.subnet, sizeof(pendingConfig.subnet), subnetText);
+  copyText(pendingConfig.dns, sizeof(pendingConfig.dns), dnsText);
   copyText(pendingConfig.ddnsHostname, sizeof(pendingConfig.ddnsHostname), source.arg("hostname"));
   copyText(pendingConfig.ddnsUsername, sizeof(pendingConfig.ddnsUsername), source.arg("ddnsUsername"));
   applySecretValue(pendingConfig.ddnsPassword, sizeof(pendingConfig.ddnsPassword), source.arg("ddnsPassword"));
@@ -1098,7 +1175,6 @@ void handleSave() {
     sendDashboardPage(dashboardServer, 400, error, "err");
     return;
   }
-  applyAddressFallback();
   saveConfig();
   releaseStaging();
   sendDashboardPage(dashboardServer, 200, "配置已保存，设备正在重启。", "ok");
@@ -1228,6 +1304,7 @@ String percentEncode(const String& value) {
   return encoded;
 }
 
+// 核心没有可靠的 base64 导出接口 只为 40 字节以内的签名引一个库不划算 自写更省 flash
 String base64Encode(const uint8_t* data, size_t length) {
   const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   String result;
@@ -1407,7 +1484,7 @@ bool updateCloudflareDdns() {
   payload["type"] = CALLBACK_RECORD_TYPE;
   payload["name"] = config.ddnsHostname;
   payload["content"] = currentDdnsIp;
-  payload["ttl"] = 120;
+  payload["ttl"] = 120;  // Cloudflare API 文档 TTL 取值 1 或 60-86400 秒
   payload["proxied"] = false;
   String body;
   serializeJson(payload, body);
@@ -1491,12 +1568,12 @@ bool updateTencentDdns() {
     Serial.println("腾讯云未找到匹配 DNS 记录");
     return false;
   }
-  int recordId = records[0]["RecordId"] | 0;
+  int recordId = records[0]["RecordId"] | 0;  // 只取第一条 未按记录类型二次筛选
   StaticJsonDocument<512> update;
   update["Domain"] = config.tencentDomain;
   update["RecordId"] = recordId;
   update["SubDomain"] = config.tencentSubDomain;
-  update["RecordLine"] = "默认";
+  update["RecordLine"] = "默认";  // DNSPod 默认线路名 中文原样发送
   update["Value"] = currentDdnsIp;
   serializeJson(update, payload);
   response = tencentRequest("ModifyRecord", payload, status);

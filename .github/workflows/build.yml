@@ -1,0 +1,23 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  platformio:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 仓库当前只有 env:nodemcuv2 新增 env 时在这里补一项
+        env: [nodemcuv2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 安装 PlatformIO
+        run: pip install platformio==6.2.0
+      - name: 编译
+        run: pio run -e ${{ matrix.env }}

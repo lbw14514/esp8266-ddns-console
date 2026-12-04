@@ -5,56 +5,56 @@ const char WEB_STYLE[] PROGMEM = R"CSS(
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 Arial,"Microsoft YaHei",sans-serif}
 a{color:var(--cyan)}
-header{height:66px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 26px;background:#0e151f}
+header{height:66px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 24px;background:#0e151f}
 header strong{font-size:17px;letter-spacing:.05em}
 header small{display:block;color:var(--muted);font-size:12px;margin-top:2px}
 .right{display:flex;align-items:center;gap:16px}
 .live{display:flex;align-items:center;gap:8px;color:var(--green);font-size:12px}
-.live i{width:8px;height:8px;border-radius:50%;background:currentColor;box-shadow:0 0 10px currentColor}
+.live i{width:8px;height:8px;border-radius:50%;background:currentColor}
 .live.off{color:var(--amber)}
-.lang{background:transparent;border:1px solid var(--line);color:var(--text);border-radius:4px;padding:7px 11px;cursor:pointer;font:inherit}
+.lang{background:transparent;border:1px solid var(--line);color:var(--text);border-radius:6px;padding:8px 12px;cursor:pointer;font:inherit}
 .layout{display:flex;min-height:calc(100vh - 66px)}
-aside{width:222px;background:#0e151f;border-right:1px solid var(--line);padding:22px 13px}
+aside{width:222px;background:#0e151f;border-right:1px solid var(--line);padding:24px 12px}
 aside .label{color:#536477;font-size:11px;letter-spacing:.12em;padding:0 12px 10px}
-aside button{display:flex;align-items:center;gap:11px;width:100%;border:0;background:transparent;color:#8e9caf;padding:11px 12px;margin:3px 0;border-radius:4px;text-align:left;cursor:pointer;font:inherit}
+aside button{display:flex;align-items:center;gap:12px;width:100%;border:0;background:transparent;color:#8e9caf;padding:12px;margin:3px 0;border-radius:6px;text-align:left;cursor:pointer;font:inherit}
 aside button b{width:7px;height:7px;border:1px solid currentColor;border-radius:50%}
 aside button.active,aside button:hover{background:#172534;color:var(--cyan)}
-main{width:100%;max-width:1180px;margin:0 auto;padding:26px 30px 48px}
-.topline{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:22px;gap:14px}
+main{width:100%;max-width:1180px;margin:0 auto;padding:24px 30px 48px}
+.topline{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:24px;gap:14px}
 .topline h1{font-size:24px;margin:0 0 4px}
 .topline p{color:var(--muted);margin:0}
 .note{color:var(--muted);font-size:12px}
 .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
-.metric{background:var(--panel);border:1px solid var(--line);border-radius:5px;padding:16px 17px;min-height:100px}
+.metric{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;min-height:100px}
 .metric .cap{font-size:11px;color:var(--muted);letter-spacing:.08em}
 .metric strong{display:block;font-size:20px;margin-top:12px;word-break:break-all}
 .metric .sub{color:var(--muted);font-size:12px;margin-top:5px}
 .metric.ok strong{color:var(--green)}.metric.cyan strong{color:var(--cyan)}.metric.warn strong{color:var(--amber)}
-.section{background:var(--panel);border:1px solid var(--line);border-radius:5px;margin-bottom:14px}
-.section-head{padding:15px 19px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}
+.section{background:var(--panel);border:1px solid var(--line);border-radius:6px;margin-bottom:14px}
+.section-head{padding:16px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}
 .section-head h2{font-size:15px;margin:0}
 .section-head span{font-size:11px;color:var(--muted);letter-spacing:.1em}
-.section-body{padding:19px}
-.form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px 19px}
-label{display:grid;gap:7px;color:#a9b7c7;font-size:12px}
-label.check{display:flex;align-items:center;gap:9px;margin-bottom:15px;color:#c3d2e2;font-size:13px}
+.section-body{padding:16px}
+.form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+label{display:grid;gap:8px;color:#a9b7c7;font-size:12px}
+label.check{display:flex;align-items:center;gap:8px;margin-bottom:16px;color:#c3d2e2;font-size:13px}
 label.check input{width:auto;margin:0}
-input,select,textarea{width:100%;background:#0d141d;border:1px solid #2a3a4e;color:var(--text);border-radius:4px;padding:10px 11px;font:inherit}
+input,select,textarea{width:100%;background:#0d141d;border:1px solid #2a3a4e;color:var(--text);border-radius:6px;padding:10px 12px;font:inherit}
 textarea{min-height:76px;resize:vertical}
 input:focus,select:focus,textarea:focus{outline:0;border-color:var(--cyan)}
 .full{grid-column:1/-1}
 .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 .hidden{display:none}
 .actions{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-top:16px}
-.btn{border:1px solid var(--line);background:#172534;color:var(--text);border-radius:4px;padding:10px 16px;cursor:pointer;font:inherit}
-.save{border:0;border-radius:4px;background:var(--cyan);color:#071018;padding:11px 24px;font-weight:700;cursor:pointer}
-.alert{border-left:3px solid var(--cyan);background:#112330;color:#b9d7e1;padding:13px 16px;margin-bottom:16px;font-size:13px}
+.btn{border:1px solid var(--line);background:#172534;color:var(--text);border-radius:6px;padding:10px 16px;cursor:pointer;font:inherit}
+.save{border:0;border-radius:6px;background:var(--cyan);color:#071018;padding:12px 24px;font-weight:700;cursor:pointer}
+.alert{border-left:3px solid var(--cyan);background:#112330;color:#b9d7e1;padding:12px 16px;margin-bottom:16px;font-size:13px}
 .alert.err{border-left-color:var(--red)}
 .alert.ok{border-left-color:var(--green)}
 .steps{margin:6px 0 0 18px;padding:0}
 .steps li{margin:3px 0}
 @media(max-width:780px){
-header{padding:0 15px}
+header{padding:0 16px}
 aside{width:54px;padding:18px 6px}
 aside .label,aside button span{display:none}
 aside button{justify-content:center;padding:12px 0}
@@ -161,7 +161,7 @@ __MESSAGE__
 <label><span data-i18n="lab.dns">DNS</span><input id="dns" name="dns" value="__DNS__"></label>
 <span class="note full" data-i18n="hint.ipAccess">此 IP 为用户连接该网络后访问本设备所需的地址，同网络的设备用 http://该IP 打开管理页</span>
 </div>
-<div class="row" style="margin-top:15px"><button class="btn" type="button" id="probeBtn" data-i18n="btn.probe">测试连接并获取信息</button><span id="probeInfo" class="note"></span></div>
+<div class="row" style="margin-top:16px"><button class="btn" type="button" id="probeBtn" data-i18n="btn.probe">测试连接并获取信息</button><span id="probeInfo" class="note"></span></div>
 <span id="probeWarn" class="note"></span>
 <span class="note full" data-i18n="hint.secret">密码与密钥不再回显：留空保持原值，输入 - 清空已保存内容</span>
 </div></section>

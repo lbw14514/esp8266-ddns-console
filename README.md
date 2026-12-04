@@ -2,6 +2,12 @@
 
 把 ESP8266 做成一台带自研配网页面的 DDNS 小主机：手机连上它的热点即可配好 WiFi，之后设备固定在同一网段的可用地址上提供管理页，并持续把公网 IP 同步到域名；WiFi 掉线自动重连，必要时重新开放配网热点。
 
+作者 雾雨卢本伟
+
+**免责声明** 自用固件 不保证适配所有路由器与 DDNS 服务商 出错自负
+
+# 第一部分 普通使用者
+
 ## 解决了什么问题
 
 - 无屏幕设备配网麻烦：自带 `ESP8266-Setup` 热点与深色配置页，手机即可完成 WiFi、地址、DDNS 配置
@@ -72,16 +78,19 @@ https://dynv6.com/api/update?hostname={hostname}&token={password}&ipv4={ip}
 
 ### 安全提示
 
-Web 服务使用 HTTP 且没有登录认证，只建议在可信局域网内访问，不要把端口直接映射到公网。
+- Web 服务使用 HTTP 且没有登录认证，只建议在可信局域网内访问，不要把端口直接映射到公网。
+- 配置里的 WiFi 密码、DDNS 密码与各云厂商 AccessKey、API Token、SecretKey 全部以明文存进 flash，没有加密，拿到板子用 `esptool read_flash` 就能整份读出，别在共享设备上填生产密钥。
 
 ## 配置与安全约定
 
 - HTTPS 默认校验证书，内置信任根：`ISRG Root X1`、`GTS Root R4`、`DigiCert Global Root G2`、`Amazon Root CA 1`、`GlobalSign Root CA - R3`。自建、自签证书或服务端不支持 TLS 最大分片长度扩展时，可在 DDNS 页取消勾选“校验 HTTPS 证书”（勾选时串口会输出 `[tls]` 开头的失败原因）
 - 证书校验依赖系统时间，设备启动后通过 NTP 校时；时间未就绪时本轮 DDNS 会跳过并在下一周期重试
 - 密码与密钥不再回显：表单留空表示保持原值，输入 `-` 表示清空该项（WiFi 密码、DDNS 密码、AccessKey Secret、API Token、SecretKey、配置 AP 密码）
-- 服务商与记录类型做白名单校验，端口、同步周期等参数非法时会直接报错，不会静默改写
+- 服务商与记录类型做白名单校验，端口、同步周期、IP 格式等参数非法时会直接报错，不会静默改写
 - 配置存入 EEPROM 时带上 CRC 校验，写入失败会输出日志，读取到损坏内容时回退默认值
 
 ---
 
-运行原理、DDNS 调度与兜底机制、厂商接口实现细节、通用模式完整教程见 [TECHNICAL.md](TECHNICAL.md)。
+# 第二部分 开发者
+
+构建、依赖、目录结构与 CI 见 [DEVELOPER.md](DEVELOPER.md)。运行原理、DDNS 调度与兜底机制、厂商接口实现细节、通用模式完整教程见 [TECHNICAL.md](TECHNICAL.md)。
